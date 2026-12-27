@@ -1,14 +1,14 @@
 # OpsPilot
 
-**An incremental data pipeline, analytics API, and delay-prediction service for NYC 311 service requests.**
+OpsPilot is a solo data engineering portfolio project built on NYC 311 service requests. The core deliverable is a scheduled pipeline that preserves raw records, validates changes, and serves reliable PostgreSQL analytics.
 
-OpsPilot ingests public NYC 311 data on a schedule, validates and stores it in PostgreSQL, serves it through a fast query API, and predicts which requests are likely to take unusually long to resolve. It is built the way a small production data team would build it: idempotent ingestion, quarantined bad data, measured performance, leakage-safe ML, containers, CI, and monitoring.
+The pipeline will track freshness, reconcile row counts, and recover from interrupted loads. FastAPI exposes the curated data. Resolution-time prediction is an optional downstream consumer.
 
 <!-- Uncomment after T7 (CI) is merged:
 ![CI](https://github.com/rudrark0109/OpsPilot/actions/workflows/ci.yml/badge.svg)
 -->
 
-> **Status: planning complete, implementation starting.**
+> **Status: T1 in progress. The local single-page client has two passing mocked cases. Scaffolding and profiling remain open.**
 > This README only describes what is built when a checkbox below is ticked. Results are filled in from real, measured runs and never estimated. See [Status](#status).
 
 ---
@@ -19,9 +19,9 @@ City operations teams work with millions of service requests (noise complaints, 
 
 1. **Stale data.** Analysts re-download files by hand.
 2. **Slow, unreliable access.** Raw exports are hard to query and easy to misread.
-3. **No early warning.** Nobody can tell which requests are likely to drag on for weeks.
+3. **Untracked changes.** Older requests can close after the initial download.
 
-OpsPilot addresses all three with a reproducible pipeline and a model that is evaluated honestly against a simple baseline.
+The design uses replayable raw data, upserts by request ID, and a checkpoint that advances only after successful ingestion.
 
 ## What it does
 
@@ -30,10 +30,12 @@ OpsPilot addresses all three with a reproducible pipeline and a model that is ev
 | **Incremental ingestion** | Pulls NYC 311 data from the Socrata SODA2.1 API using paging, retries with backoff, and a watermark. Re-running never creates duplicates. |
 | **Data quality gate** | Every record is validated. Bad records are quarantined with a reason instead of being silently dropped. Every run logs fetched, inserted, updated and rejected counts. |
 | **Query API** | FastAPI service with filtered, keyset-paginated record queries and aggregate statistics. |
-| **Delay prediction** | A gradient-boosted model predicts resolution time from information known when a request is created. It is compared against a per-agency, per-complaint baseline on a time-based test split. |
+| **Optional delay prediction** | A gradient-boosted model predicts resolution time from information known when a request is created. It is compared against a per-agency, per-complaint baseline on a time-based test split. |
 | **Operations** | Docker Compose setup, CI, scheduled ingestion, Prometheus metrics, structured logs, drift checks and a runbook. |
 
 ## Architecture
+
+The ML branch is optional. The core pipeline runs through PostgreSQL and FastAPI.
 
 ```mermaid
 flowchart LR
@@ -63,9 +65,19 @@ Python 3.12 · PostgreSQL 16 · SQLAlchemy 2 · Alembic · FastAPI · Pydantic v
 ```bash
 git clone https://github.com/rudrark0109/OpsPilot.git
 cd OpsPilot
-cp .env.example .env        # add your Socrata app token and database URL
+cp .env.example .env        # choose a URL-safe POSTGRES_PASSWORD before first startup
 
-docker compose up -d db
+docker compose up -d --wait db
+docker compose exec db psql -U opspilot -d opspilot -c '\l'
+```
+
+PostgreSQL 16 listens on `127.0.0.1:55432` to avoid conflicts with local servers.
+On first startup, the `pgdata` volume is initialized with `opspilot` and
+`opspilot_test`. Subsequent starts reuse the stored password and databases.
+
+Once migrations and the API are available, continue with
+
+```bash
 alembic upgrade head
 python -m opspilot.ingestion.run --since 2025-01-01 --until 2025-02-01   # backfill one month
 uvicorn opspilot.api.main:app --reload                                   # http://localhost:8000/docs
@@ -82,7 +94,8 @@ docker compose run --rm ingest            # one-off ingestion job
 
 | Variable | Purpose |
 |---|---|
-| `SOCRATA_APP_TOKEN` | Free app token from NYC Open Data (sent as `X-App-Token`). |
+| `POSTGRES_PASSWORD` | Initial local PostgreSQL password, used by both example URLs. |
+| `SOCRATA_APP_TOKEN` | Optional. Omit for anonymous public reads or set for higher rate limits. |
 | `DATABASE_URL` | PostgreSQL connection string for the app. |
 | `TEST_DATABASE_URL` | Separate database used by the test suite. |
 | `MODEL_PATH` | Path to the trained model artifact (optional; `/predict` returns 503 without it). |
@@ -103,25 +116,25 @@ docker compose run --rm ingest            # one-off ingestion job
 
 Interactive docs are served at `/docs` when the API is running.
 
-## Machine learning approach
+## Optional prediction extension
 
 - **Target:** resolution time (closed date minus created date) for closed requests. The exact definition and its limits are documented before training.
 - **No leakage:** features come only from information available at the moment a request is created. A forbidden-columns list and automated tests enforce this.
 - **Time-based split:** train on older periods, validate and test on newer ones. No random splits for headline numbers.
-- **Baseline first:** the model must beat the median resolution time per agency and complaint type.
+- **Baseline first:** compare the model with the median resolution time per agency and complaint type.
 - **Known limitation:** requests that are still open have no resolution time, so training on closed requests biases toward faster cases. This is handled and discussed explicitly in the design docs.
 
 ## Repository layout
 
 ```
-src/opspilot/
+opspilot/
   clients/      Socrata API client (the only module that talks to Socrata)
   ingestion/    validation, upsert, watermark, runner CLI
   db/           SQLAlchemy models and sessions
   api/          FastAPI app, routers, schemas, services
   ml/           target, features, split, baseline, training, evaluation
 migrations/     Alembic migrations
-tests/          mirrors src/
+tests/          mirrors opspilot/
 scripts/        exploration, EXPLAIN, drift and load-test scripts
 docs/           design docs, decisions, performance notes, runbook
 ```
@@ -139,16 +152,21 @@ Each box is ticked only when the work is merged and tested.
 - [ ] T6 Analytics API, T6b indexes and performance pass
 - [ ] T7 Continuous integration
 
-**Phase B: Machine learning**
-- [ ] T8 Target, features, time split, baseline
-- [ ] T9 Training, evaluation, MLflow
-- [ ] T10 Prediction endpoint
-
 **Phase C: Production**
+
 - [ ] T11 Containerization
 - [ ] T12 Scheduled ingestion
 - [ ] T13 Monitoring and benchmarks
 - [ ] T14 Deployment and runbook
+
+**T15 · Portfolio write-up**
+
+- [ ] Document measured pipeline behavior and recovery evidence.
+
+**Optional Phase B: Machine learning**
+- [ ] T8 Target, features, time split, baseline
+- [ ] T9 Training, evaluation, MLflow
+- [ ] T10 Prediction endpoint
 
 **Later (not started):** LLM-based trend explanations over verified query results, and an investigation agent that selects tools and produces evidence-backed reports.
 
@@ -163,7 +181,7 @@ Each box is ticked only when the work is merged and tested.
 | Rejected record rate | _TBD (T5)_ |
 | Index speedup on key queries | _TBD (T6b)_ |
 | API p95 latency under load | _TBD (T13)_ |
-| Model vs. baseline on the test split | _TBD (T9)_ |
+| Optional model vs. baseline on the test split | _TBD (T9)_ |
 
 ## Documentation
 
