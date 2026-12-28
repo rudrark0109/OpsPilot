@@ -1,5 +1,6 @@
 # Temporarily ignore local documentation
 /docs/
+/data/
 
 /Agents.md
 /AGENTS.md
